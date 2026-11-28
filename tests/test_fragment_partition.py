@@ -1,9 +1,10 @@
 """Check real process admission and one-based diagnostics without native jobs."""
 
 import pytest
-from aiida import engine, orm
 import test_fragment_serial
+from aiida import engine, orm
 from test_fragment_serial import TestWorkflow, run_case
+
 from aiida_nanotech_empa.utils.fragment_partition import adsorption_fragment_charges
 from aiida_nanotech_empa.workflows.cp2k.fragment_separation import (
     Cp2kFragmentSeparationWorkChain,
