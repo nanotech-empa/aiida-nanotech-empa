@@ -4,6 +4,7 @@ from aiida import engine, orm, plugins
 
 from ...utils import common_utils, split_structure, string_utils
 from ...utils.cp2k_results import calculation_boundary
+from ...utils.fragment_partition import adsorption_fragment_charges
 from . import cp2k_utils
 from .electrostatics import apply_poisson
 
@@ -56,7 +57,8 @@ class Cp2kFragmentSeparationWorkChain(engine.WorkChain):
         spec.input_namespace(
             "fragments",
             valid_type=orm.List,
-            help="List of indices of atoms defining individual fragments.",
+            help="Zero-based indices. Physical fragments must partition the structure. "
+            "An explicit 'all' reference, if provided, must contain every atom once.",
         )
 
         spec.input(
@@ -148,8 +150,13 @@ class Cp2kFragmentSeparationWorkChain(engine.WorkChain):
 
     @staticmethod
     def validate_inputs(inputs, _=None):
-        """Validate the complete boundary model before any component is submitted."""
+        """Check the partition, charge balance and boundary model before submission."""
         try:
+            charges = adsorption_fragment_charges(
+                len(inputs["structure"].sites),
+                inputs["fragments"],
+                inputs["dft_params"].get("charges", {}),
+            )
             parameters = cp2k_utils.load_protocol(
                 "geo_opt_protocol.yml", inputs["protocol"].value
             )
@@ -159,7 +166,16 @@ class Cp2kFragmentSeparationWorkChain(engine.WorkChain):
                 inputs["dft_params"].get_dict(),
                 inputs.get("auxilary_dictionaries", {}),
             )
-        except ValueError as exc:
+            # An auxiliary DFT/CHARGE applies to every SCF, not to a named component.
+            for auxiliary in reversed(
+                list(inputs.get("auxilary_dictionaries", {}).values())
+            ):
+                dft = auxiliary.get_dict().get("FORCE_EVAL", {}).get("DFT", {})
+                if "CHARGE" in dft:
+                    if any(float(dft["CHARGE"]) != q for q in charges.values()):
+                        return "Auxiliary DFT/CHARGE conflicts with the fragment charges. Set dft_params.charges per fragment."
+                    break
+        except (TypeError, ValueError) as exc:
             return str(exc)
 
     def should_run_serially(self):
@@ -215,6 +231,11 @@ class Cp2kFragmentSeparationWorkChain(engine.WorkChain):
 
     def run_scfs(self):
         """Run SCF calculation for the whole system and for fragments."""
+        charges = adsorption_fragment_charges(
+            len(self.inputs.structure.sites),
+            self.inputs.fragments,
+            self.inputs.dft_params.get("charges", {}),
+        )
         # Firt run SCF for the whole system and its fragments.
         for inputs in split_structure.split_structure(
             structure=self.inputs.structure,
@@ -269,14 +290,7 @@ class Cp2kFragmentSeparationWorkChain(engine.WorkChain):
                 "1 1 1"
             )
 
-            # If charge is set, add it to the corresponding section of the input.
-            if (
-                "charges" in self.inputs.dft_params
-                and fragment in self.inputs.dft_params["charges"]
-            ):
-                input_dict["FORCE_EVAL"]["DFT"]["CHARGE"] = self.inputs.dft_params[
-                    "charges"
-                ][fragment]
+            input_dict["FORCE_EVAL"]["DFT"]["CHARGE"] = charges[fragment]
 
             if self.inputs.dft_params.get("uks"):
                 input_dict["FORCE_EVAL"]["DFT"]["UKS"] = ".TRUE."
