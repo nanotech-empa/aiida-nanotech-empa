@@ -14,12 +14,13 @@ def adsorption_fragment_charges(atom_count, fragments, charges):
 
     The optional `all` row describes the reference system. Its atoms are
     excluded from the partition count and its charge defaults to the sum.
+    Invalid form data raises ValueError for display in the adsorption editor.
     """
     expected = set(range(atom_count))
     owners = {}
     component_charges = {}
     if not isinstance(charges, dict):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004
             "Fragment charges must be a mapping from fragment names to charges."
         )
     unknown = charges.keys() - (set(fragments) | {"all"})
@@ -33,7 +34,7 @@ def adsorption_fragment_charges(atom_count, fragments, charges):
         counts = Counter()
         for site in sites:
             if isinstance(site, bool) or not isinstance(site, Integral):
-                raise ValueError(
+                raise ValueError(  # noqa: TRY004
                     f"Fragment '{name}' contains a non-integer atom index."
                 )
             counts[site] += 1
