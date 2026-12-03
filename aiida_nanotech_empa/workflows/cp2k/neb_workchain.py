@@ -1,4 +1,5 @@
 import copy
+import math
 from numbers import Integral
 
 import numpy as np
@@ -6,6 +7,7 @@ from aiida import engine, orm, plugins
 
 from ...utils import common_utils
 from . import cp2k_utils
+from .neb_barrier import evaluate_barriers
 
 Cp2kCalculation = plugins.CalculationFactory("cp2k")
 
@@ -48,6 +50,25 @@ def _initial_scf_resources(resources, nproc_rep, scheduler):
     return scf
 
 
+def _validate_inputs(inputs, _=None):
+    budget = (
+        inputs["max_automatic_restarts"].value
+        if "max_automatic_restarts" in inputs
+        else 0
+    )
+    if budget < 0:
+        return "Max automatic restarts must be a nonnegative integer"
+    if budget:
+        threshold = inputs.get("barrier_threshold_ev")
+        if (
+            threshold is None
+            or not math.isfinite(threshold.value)
+            or threshold.value <= 0
+        ):
+            return "A positive finite barrier threshold in eV is required"
+    return cp2k_utils.validate_poisson_inputs(inputs)
+
+
 class Cp2kNebWorkChain(engine.WorkChain):
     @classmethod
     def define(cls, spec):
@@ -72,6 +93,9 @@ class Cp2kNebWorkChain(engine.WorkChain):
         spec.input("dft_params", valid_type=orm.Dict)
         spec.input("sys_params", valid_type=orm.Dict)
         spec.input("neb_params", valid_type=orm.Dict)
+        spec.input("max_automatic_restarts", valid_type=orm.Int, required=False)
+        spec.input("barrier_threshold_ev", valid_type=orm.Float, required=False)
+        spec.output("barrier_status", valid_type=orm.Dict, required=False)
         spec.input(
             "options",
             valid_type=dict,
@@ -80,11 +104,11 @@ class Cp2kNebWorkChain(engine.WorkChain):
         )
 
         # Workchain outline.
-        spec.inputs.validator = cp2k_utils.validate_poisson_inputs
+        spec.inputs.validator = _validate_inputs
         spec.outline(
             cls.setup,
             engine.if_(cls.should_run_scf)(cls.first_scf),
-            cls.submit_neb,
+            engine.while_(cls.needs_segment)(cls.submit_neb, cls.inspect_segment),
             cls.finalize,
         )
         spec.outputs.dynamic = True
@@ -131,6 +155,10 @@ class Cp2kNebWorkChain(engine.WorkChain):
         )
         self.ctx.sys_params = self.inputs.sys_params.get_dict()
         self.ctx.neb_params = self.inputs.neb_params.get_dict()
+
+        self.ctx.needs_segment = True
+        self.ctx.restarts_used = 0
+        self.ctx.remaining_it_steps = self.ctx.neb_params.get("nsteps_it", 5)
 
         # The input structure is the  NEB replica 0 if we do not continue from previous NEB.
         all_replica_nodes = [self.inputs.structure]
@@ -264,6 +292,9 @@ class Cp2kNebWorkChain(engine.WorkChain):
         self.report(f"Submitted scf of the initial geometry: {future.pk}")
         self.to_context(initial_scf=future)
 
+    def needs_segment(self):
+        return self.ctx.needs_segment
+
     def submit_neb(self):
         self.report("Submitting NEB optimization")
         if self.ctx.should_run_scf and not self.ctx.initial_scf.is_finished_ok:
@@ -280,7 +311,22 @@ class Cp2kNebWorkChain(engine.WorkChain):
         )
 
         # wfn cp commands.
-        if self.ctx.should_run_scf:
+        if self.ctx.restarts_used:
+            builder.parent_calc_folder = self.ctx.neb.outputs.remote_folder
+            self.ctx.input_dict["EXT_RESTART"] = {
+                "RESTART_FILE_NAME": "parent_calc/aiida-1.restart",
+                "RESTART_DEFAULT": False,
+                "RESTART_BAND": True,
+            }
+            if self.ctx.input_dict["MOTION"]["BAND"]["BAND_TYPE"] == "CI-NEB":
+                self.ctx.input_dict["MOTION"]["BAND"]["CI_NEB"]["NSTEPS_IT"] = (
+                    self.ctx.remaining_it_steps
+                )
+            cp_commands = "".join(
+                f"cp parent_calc/{name} ./{name} || exit 1\n"
+                for name in self._wavefunctions()
+            )
+        elif self.ctx.should_run_scf:
             cp_commands = ""
             ndigits = len(str(self.ctx.neb_params["number_of_replica"]))
             for i in range(self.ctx.neb_params["number_of_replica"]):
@@ -299,8 +345,85 @@ class Cp2kNebWorkChain(engine.WorkChain):
                 cp_commands += wfn_cp_command + "\n"
 
         builder.metadata.options.prepend_text = cp_commands
+        if (
+            "max_automatic_restarts" in self.inputs
+            and self.inputs.max_automatic_restarts.value
+        ):
+            builder.metadata.call_link_label = f"band_{self.ctx.restarts_used:03d}"
         builder.parameters = orm.Dict(self.ctx.input_dict)
         self.to_context(neb=self.submit(builder))
+
+    def _wavefunctions(self):
+        count = self.ctx.neb_params["number_of_replica"]
+        return [
+            f"aiida-BAND{i:0{len(str(count))}d}-RESTART.wfn"
+            for i in range(1, count + 1)
+        ]
+
+    def inspect_segment(self):
+        self.ctx.needs_segment = False
+        child = self.ctx.neb
+        budget = (
+            self.inputs.max_automatic_restarts.value
+            if "max_automatic_restarts" in self.inputs
+            else 0
+        )
+        previous = self.ctx.get("barrier_result")
+        self.ctx.barrier_result = None
+        if (
+            not budget
+            or child.is_finished_ok
+            or child.exit_status
+            != Cp2kCalculation.exit_codes.ERROR_OUT_OF_WALLTIME.status
+        ):
+            return
+        outputs = child.outputs
+        if not {"output_parameters", "retrieved", "remote_folder"}.issubset(outputs):
+            self.report("Missing native NEB outputs after walltime.")
+            return
+        status = outputs.output_parameters
+        if status["termination_reason"] != "walltime" or not all(
+            f"opt_replica_{i:03d}" in outputs
+            for i in range(self.ctx.neb_params["number_of_replica"])
+        ):
+            return
+        kwargs = {"previous": previous} if previous is not None else {}
+        decision = evaluate_barriers(
+            outputs.retrieved,
+            child.inputs.parameters,
+            status,
+            self.inputs.barrier_threshold_ev,
+            **kwargs,
+        )
+        self.ctx.barrier_result = decision
+        if not decision["usable_profiles"]:
+            self.report(f"Cannot evaluate the saved band: {decision['reason']}")
+            return
+        if decision["barrier_converged"]:
+            self.report(
+                "Workflow converged by barrier stability. Inspect the native CP2K force criteria."
+            )
+            return
+        if self.ctx.restarts_used >= budget:
+            self.report("Automatic restart budget exhausted.")
+            return
+        try:
+            files = {
+                item["name"]
+                for item in outputs.remote_folder.listdir_withattributes()
+                if not item["isdir"] and item["attributes"].st_size > 0
+            }
+        except OSError as exc:
+            self.report(f"Cannot read the NEB checkpoint: {exc}")
+            return
+        if not files.issuperset(["aiida-1.restart", *self._wavefunctions()]):
+            self.report("Missing CP2K BAND checkpoint or replica wavefunction.")
+            return
+        self.ctx.remaining_it_steps = max(
+            0, self.ctx.remaining_it_steps - decision["last_step"]
+        )
+        self.ctx.restarts_used += 1
+        self.ctx.needs_segment = True
 
     def finalize(self):
         self.report("Finalizing.")
@@ -317,6 +440,11 @@ class Cp2kNebWorkChain(engine.WorkChain):
                 self.out(label, self.ctx.neb.outputs[label])
 
         common_utils.add_extras(self.inputs.structure, "surfaces", self.node.uuid)
+        decision = getattr(self.ctx, "barrier_result", None)
+        if decision is not None:
+            self.out("barrier_status", decision)
+            if decision["barrier_converged"]:
+                return engine.ExitCode(0)
         if not self.ctx.neb.is_finished_ok:
             if "replica_energies" in self.ctx.neb.outputs:
                 return self.exit_codes.ERROR_INCOMPLETE_NEB
